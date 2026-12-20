@@ -92,11 +92,14 @@ The output directory will hold results such as outlier mask files, integrated po
 
 The configuration file can be created using the pipeline's calibration program, or loaded from an existing .imctrl (GSAS-II) or .poni (PyFAI) file.
 To create a new configuration file from scratch, click "open calibration program" button and follow the guidelines provided inside.
+In the calibration program, set the detector pixel sizes before using ``Load imctrl`` to import existing calibration parameters and integration settings.
 If using a .poni file, you must manually enter the integration range, number of integration bins, and polarization to correct for.
 If using an .imctrl file, you may optionally overwrite the configuration values.
 
 The flat-field file, experimental mask, and bad pixel masks are optional.
 The ``Open Mask Creation Program`` button will launch ``mask_widget.py`` file for generating an experimental mask.
+When an input directory is specified, both the calibration and mask creation programs start their image selection dialogs there.
+The mask creation program also starts its image-control and immask file dialogs there.
 It is recommended to block out sections such as the beamstop and sample environment shadow that should not contribute to the analysis.
 The pipeline will automatically mask out dead (zero intensity) pixels, but if there is a known detector mask, place it in the bad pixel mask.
 

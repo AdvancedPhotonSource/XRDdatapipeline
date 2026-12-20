@@ -1,6 +1,8 @@
 import os
 import sys
 import html
+import ast
+from decimal import Decimal
 from itertools import combinations
 
 # Select the same Qt binding used by mask_widget.py.
@@ -31,6 +33,74 @@ WAVELENGTH_KEY = "Wavelength (Å) "
 FIT_KEYS = GEOMETRY_KEYS + (WAVELENGTH_KEY,)
 
 pg.setConfigOptions(imageAxisOrder="row-major")
+
+
+def read_calibration_imctrl(filename):
+    """Read the fields used by the calibrator without executing file contents."""
+    numeric_keys = {
+        "distance", "tilt", "rotation", "DetDepth", "wavelength",
+        "outChannels",
+    }
+    pair_keys = {"center", "IOtth", "LRazimuth"}
+    values = {}
+
+    def number(node):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in ("np", "numpy")
+            and node.func.attr in ("float16", "float32", "float64")
+            and len(node.args) == 1
+            and not node.keywords
+        ):
+            node = node.args[0]
+        value = ast.literal_eval(node)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("Expected a numeric value.")
+        value = float(value)
+        if not np.isfinite(value):
+            raise ValueError("Values must be finite.")
+        return value
+
+    with open(filename, encoding="utf-8") as file:
+        for line in file:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, separator, text = line.partition(":")
+            key = key.strip()
+            if key not in numeric_keys | pair_keys | {"varyList"}:
+                continue
+            if not separator:
+                raise ValueError(f"Missing value for {key}.")
+            try:
+                if key == "center" and "," not in text:
+                    parts = text.strip().strip("[]()").split()
+                    if len(parts) != 2:
+                        raise ValueError("Expected two values.")
+                    value = [number(ast.parse(part, mode="eval").body) for part in parts]
+                else:
+                    node = ast.parse(text.strip(), mode="eval").body
+                    if key in pair_keys:
+                        if not isinstance(node, (ast.List, ast.Tuple)) or len(node.elts) != 2:
+                            raise ValueError("Expected two values.")
+                        value = [number(item) for item in node.elts]
+                    elif key == "varyList":
+                        value = ast.literal_eval(node)
+                        if not isinstance(value, dict) or any(
+                            not isinstance(item, bool) for item in value.values()
+                        ):
+                            raise ValueError("Expected a dictionary of boolean values.")
+                    else:
+                        value = number(node)
+            except (ValueError, SyntaxError, TypeError) as exc:
+                raise ValueError(f"Invalid {key}: {exc}") from exc
+            values[key] = value
+    if not values:
+        raise ValueError("No calibration or integration settings found.")
+    return values
+
 
 # ==============================================================================
 # GSAS-II IMAGE CALIBRANT DICTIONARY LOOKUP ENGINE
@@ -168,10 +238,11 @@ def gsas2_metric_projection(pts_x, pts_y, x0, y0, distance, tilt, tilt_rotation,
 # MAIN WINDOW USER INTERFACE ECOSYSTEM
 # ==============================================================================
 class GSAS2CalibratorApp(QtWidgets.QWidget):
-    def __init__(self, pipeline_handoff_file=None):
+    def __init__(self, pipeline_handoff_file=None, image_directory=None):
         super().__init__()
 
         self.pipeline_handoff_file = pipeline_handoff_file
+        self.image_directory = image_directory
 
         self.setWindowTitle("2D Diffraction Calibrator")
         self.resize(1300, 850)
@@ -180,6 +251,7 @@ class GSAS2CalibratorApp(QtWidgets.QWidget):
         self.image_data = None
         self.image_file_name = None
         self.calibrated_geometry = None
+        self.loaded_imctrl_center = False
 
         self.tracked_points_x = []
         self.tracked_points_y = []
@@ -308,16 +380,20 @@ class GSAS2CalibratorApp(QtWidgets.QWidget):
         panel = QtWidgets.QWidget()
         controls = QtWidgets.QVBoxLayout(panel)
 
-        self.btn_help = QtWidgets.QPushButton("Quick Guide")
+        self.btn_help = QtWidgets.QPushButton("Quick guide")
         self.btn_help.clicked.connect(self.show_help)
 
         self.btn_load_image = QtWidgets.QPushButton("Load image")
         self.btn_load_image.clicked.connect(self.load_image_popup)
 
+        self.btn_load_imctrl = QtWidgets.QPushButton("Load imctrl")
+        self.btn_load_imctrl.clicked.connect(self.load_imctrl_popup)
+
         image_guide_row = QtWidgets.QWidget()
         image_guide_layout = QtWidgets.QHBoxLayout(image_guide_row)
         image_guide_layout.setContentsMargins(0, 0, 0, 0)
         image_guide_layout.addWidget(self.btn_load_image)
+        image_guide_layout.addWidget(self.btn_load_imctrl)
         image_guide_layout.addWidget(self.btn_help)
         controls.addWidget(image_guide_row)
 
@@ -780,7 +856,9 @@ class GSAS2CalibratorApp(QtWidgets.QWidget):
             self,
             "Quick Guide",
             "1. Load TIFF image of a calibrant.\n" \
-            "2. Set pixel size, calibrant and wavelength. Do not refine wavelength.\n" \
+            "2. Set pixel size, calibrant and wavelength. Optionally load an imctrl "
+            "after setting pixel sizes. Go directly to step 5 if imported calibration "
+            "values are close to be correct. Do not refine wavelength.\n" \
             "3. Click 'Pick Beam Center', then on the image click on a spot inside "
             "the first diffraction ring. Skip this step if the beam center is already inside.\n" \
             "4. Click '8-spoke Auto Calibrate'.\n"
@@ -850,12 +928,104 @@ class GSAS2CalibratorApp(QtWidgets.QWidget):
         filename, _ = QtWidgets.QFileDialog.getOpenFileName(
             self,
             "Choose Test Image",
-            "",
+            self.image_directory or "",
             "TIFF files (*.tif *.tiff);;All files (*)",
         )
 
         if filename:
             self.load_image(filename)
+
+    def load_imctrl_popup(self):
+        filename, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Load Image Controls", self.image_directory or "",
+            "GSAS-II image controls (*.imctrl)",
+        )
+        if not filename:
+            return
+
+        try:
+            values = read_calibration_imctrl(filename)
+            params = {}
+            if "center" in values:
+                pixel_sizes = [float(self.txt_pixel_x.text()), float(self.txt_pixel_y.text())]
+                if not all(np.isfinite(size) and size > 0 for size in pixel_sizes):
+                    raise ValueError("Set positive, finite detector pixel sizes before loading the beam center.")
+                params["Beam Center X (px) "] = values["center"][0] / pixel_sizes[0]
+                params["Beam Center Y (px) "] = values["center"][1] / pixel_sizes[1]
+
+            for file_key, ui_key in (
+                ("distance", "Distance (mm) "),
+                ("tilt", "Tilt (deg) "),
+                ("rotation", "Tilt Rotation (deg) "),
+                ("DetDepth", "Penetration (fraction) "),
+                ("wavelength", WAVELENGTH_KEY),
+            ):
+                if file_key in values:
+                    params[ui_key] = values[file_key]
+            for key in ("distance", "wavelength"):
+                if key in values and values[key] <= 0:
+                    raise ValueError(f"{key} must be positive.")
+            if not all(np.isfinite(value) for value in params.values()):
+                raise ValueError("Converted calibration parameters must be finite.")
+
+            integration = []
+            if "IOtth" in values:
+                inner, outer = values["IOtth"]
+                if not 0 <= inner < outer <= 180:
+                    raise ValueError("2-theta range must satisfy 0 <= inner < outer <= 180.")
+                integration.extend(((self.spin_inner_tth, inner), (self.spin_outer_tth, outer)))
+            if "LRazimuth" in values:
+                start, end = values["LRazimuth"]
+                span = end - start
+                if not -360 <= span <= 360:
+                    raise ValueError("Azimuth range cannot exceed 360 degrees.")
+                if abs(span) == 360:
+                    start, end = 0.0, 360.0
+                else:
+                    start, end = start % 360, end % 360
+                    if end == 0 and span > 0:
+                        end = 360.0
+                integration.extend(((self.spin_azimuth_start, start), (self.spin_azimuth_end, end)))
+            if "outChannels" in values:
+                bins = values["outChannels"]
+                if not bins.is_integer() or not self.spin_integration_bins.minimum() <= bins <= self.spin_integration_bins.maximum():
+                    raise ValueError("Number of integration bins is outside the supported range.")
+                integration.append((self.spin_integration_bins, int(bins)))
+        except (OSError, UnicodeError, ValueError, OverflowError) as exc:
+            QtWidgets.QMessageBox.warning(self, "Unable to Load Image Controls", str(exc))
+            return
+
+        self.calibrated_geometry = None
+        self.btn_export_imctrl.setEnabled(False)
+        self.btn_save_pipeline.setEnabled(False)
+        for key, value in params.items():
+            self.inputs[key][0].setText(f"{value:.15g}")
+        if "center" in values:
+            self.loaded_imctrl_center = True
+        vary = values.get("varyList", {})
+        for file_key, ui_key in (
+            ("det-X", "Beam Center X (px) "), ("det-Y", "Beam Center Y (px) "),
+            ("dist", "Distance (mm) "), ("tilt", "Tilt (deg) "),
+            ("phi", "Tilt Rotation (deg) "), ("dep", "Penetration (fraction) "),
+            ("wave", WAVELENGTH_KEY),
+        ):
+            if file_key in vary:
+                self.inputs[ui_key][1].setChecked(vary[file_key])
+        for widget, value in integration:
+            blocker = QtCore.QSignalBlocker(widget)
+            if isinstance(widget, QtWidgets.QDoubleSpinBox):
+                decimals = max(0, -int(Decimal(str(value)).as_tuple().exponent))
+                widget.setDecimals(max(widget.decimals(), min(decimals, 15)))
+            widget.setValue(value)
+            del blocker
+        self.update_ring_summary()
+        self.plot_image()
+        missing = {"center", "distance", "tilt", "rotation", "DetDepth", "wavelength",
+                   "IOtth", "LRazimuth", "outChannels"} - values.keys()
+        message = f"Status: Loaded image controls from {os.path.basename(filename)}."
+        if missing:
+            message += f" Unchanged (not in file): {', '.join(sorted(missing))}."
+        self.lbl_status.setText(message)
 
     def load_image(self, filename):
         try:
@@ -909,12 +1079,13 @@ class GSAS2CalibratorApp(QtWidgets.QWidget):
         self.update_ring_summary()
 
         # A neutral initial center estimate, not a calibration result.
-        self.inputs["Beam Center X (px) "][0].setText(
-            f"{(width - 1) / 2:.4f}"
-        )
-        self.inputs["Beam Center Y (px) "][0].setText(
-            f"{(height - 1) / 2:.4f}"
-        )
+        if not self.loaded_imctrl_center:
+            self.inputs["Beam Center X (px) "][0].setText(
+                f"{(width - 1) / 2:.4f}"
+            )
+            self.inputs["Beam Center Y (px) "][0].setText(
+                f"{(height - 1) / 2:.4f}"
+            )
 
         radius = min(height, width) / 2
         self.txt_inner_edge.setText(f"{0.02 * radius:.1f}")
@@ -2829,6 +3000,7 @@ class GSAS2CalibratorApp(QtWidgets.QWidget):
         # Disable actions while the optimizer processes Qt events.
         buttons = (
             self.btn_load_image,
+            self.btn_load_imctrl,
             self.btn_pick_center,
             self.btn_spoke_calibrate,
             self.btn_refine,
@@ -3262,16 +3434,20 @@ class GSAS2CalibratorApp(QtWidgets.QWidget):
 if __name__ == "__main__":
     pipeline_handoff_file = None
     image_filename = None
+    image_directory = None
     arguments = iter(sys.argv[1:])
     for argument in arguments:
         if argument == "--pipeline-handoff":
             pipeline_handoff_file = next(arguments, None)
+        elif argument == "--image-directory":
+            image_directory = next(arguments, None)
         elif image_filename is None:
             image_filename = argument
 
     app = QtWidgets.QApplication(sys.argv)
     window = GSAS2CalibratorApp(
-        pipeline_handoff_file=pipeline_handoff_file
+        pipeline_handoff_file=pipeline_handoff_file,
+        image_directory=image_directory,
     )
     window.show()
 

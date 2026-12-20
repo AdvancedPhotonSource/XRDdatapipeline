@@ -1427,7 +1427,11 @@ class main_window(QtWidgets.QWidget):
         """
         Open the mask widget in a separate window and output its result back to the pipeline.
         """
-        self.mask_widget = MainWindow(opened_from_pipeline=True, imctrl_file=self.config_widget.file_name.text())
+        self.mask_widget = MainWindow(
+            opened_from_pipeline=True,
+            imctrl_file=self.config_widget.file_name.text(),
+            image_directory=self.input_directory_widget.file_name.text(),
+        )
         self.mask_widget.show()
         self.mask_widget.mask_location.connect(self.update_predef_mask)
 
@@ -1476,9 +1480,13 @@ class main_window(QtWidgets.QWidget):
                 self._handle_calibration_program_error(error, path, proc)
         )
         self.calibration_process = process
+        arguments = [calibration_script, "--pipeline-handoff", handoff_file]
+        image_directory = self.input_directory_widget.file_name.text()
+        if image_directory:
+            arguments.extend(["--image-directory", image_directory])
         process.start(
             sys.executable,
-            [calibration_script, "--pipeline-handoff", handoff_file],
+            arguments,
         )
 
     def _handle_calibration_program_finished(self, handoff_file):
